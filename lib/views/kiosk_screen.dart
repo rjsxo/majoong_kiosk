@@ -26,12 +26,12 @@ class KioskScreen extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: Colors.black.withOpacity(0.3),
                 ),
-                child: Center(
+                child: const Center(
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    padding: EdgeInsets.symmetric(horizontal: 24),
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      child: const Text(
+                      child: Text(
                         '화면을 눌러 시작해주세요',
                         textAlign: TextAlign.center,
                         style: TextStyle(
@@ -56,7 +56,6 @@ class KioskScreen extends StatelessWidget {
             SafeArea(
               child: StepOverlayCard(vm: vm),
             ),
-
           if (vm.step == KioskStep.paymentGuide)
             Positioned(
               left: 0,
@@ -69,6 +68,52 @@ class KioskScreen extends StatelessWidget {
                 child: const SizedBox.expand(),
               ),
             ),
+          SafeArea(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 10, right: 12),
+                child: GestureDetector(
+                  onLongPress: () async {
+                    await context.read<KioskViewModel>().resetDialectProfile();
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('지역 방언 학습 데이터가 초기화되었습니다.'),
+                          duration: Duration(seconds: 2),
+                        ),
+                      );
+                    }
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: vm.dialectProfile.isSpecialized
+                          ? const Color(0xFF15803D).withOpacity(0.88)
+                          : Colors.black.withOpacity(0.6),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: vm.dialectProfile.isSpecialized
+                            ? Colors.greenAccent
+                            : Colors.white30,
+                      ),
+                    ),
+                    child: Text(
+                      vm.dialectStatusLabel,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );

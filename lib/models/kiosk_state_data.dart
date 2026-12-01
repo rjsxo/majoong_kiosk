@@ -1,3 +1,5 @@
+import 'dialect_profile.dart';
+
 enum KioskStep {
   idle,
   askDestination,
@@ -30,10 +32,16 @@ class AiParseResult {
   final bool isUnderstood;
   final bool? isAffirmative;
   final String? extractedValue;
+  final DialectRegion detectedRegion;
+  final String? detectedDialectPhrase;
+  final String? normalizedText;
 
   const AiParseResult({
     required this.isUnderstood,
     this.isAffirmative,
     this.extractedValue,
+    this.detectedRegion = DialectRegion.standard,
+    this.detectedDialectPhrase,
+    this.normalizedText,
   });
 }

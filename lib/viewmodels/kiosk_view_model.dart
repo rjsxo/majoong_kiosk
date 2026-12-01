@@ -4,13 +4,16 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import '../models/bus_schedule.dart';
+import '../models/dialect_profile.dart';
 import '../models/kiosk_state_data.dart';
 import '../repositories/bus_repository.dart';
+import '../repositories/dialect_profile_repository.dart';
 import '../services/clova_ai_service.dart';
 
 class KioskViewModel extends ChangeNotifier {
   final BusRepository busRepository;
   final ClovaAiService aiService;
+  final DialectProfileRepository dialectRepository;
 
   final stt.SpeechToText _speech = stt.SpeechToText();
   final FlutterTts _tts = FlutterTts();
@@ -33,9 +36,13 @@ class KioskViewModel extends ChangeNotifier {
 
   String _aiMessage = '';
   String _lastRecognizedWords = '';
+  List<SpeechCandidate> _lastCandidates = [];
+  DialectProfile _dialectProfile = DialectProfile.empty();
   int _paymentCountdown = 5;
 
   Timer? _silenceTimer;
+  Timer? _retryListenTimer;
+  int _sttClientErrorCount = 0;
   int _retryCount = 0;
   int _noScheduleRetryCount = 0;
   static const int _maxRetries = 3;
@@ -43,8 +50,10 @@ class KioskViewModel extends ChangeNotifier {
   KioskViewModel({
     required this.busRepository,
     required this.aiService,
-  }) {
+    DialectProfileRepository? dialectRepository,
+  }) : dialectRepository = dialectRepository ?? DialectProfileRepository() {
     _initTts();
+    _loadDialectProfile();
   }
 
   KioskStep get step => _step;
@@ -60,9 +69,33 @@ class KioskViewModel extends ChangeNotifier {
   String get aiMessage => _aiMessage;
   int get paymentCountdown => _paymentCountdown;
   int get noScheduleRetryCount => _noScheduleRetryCount;
+  DialectProfile get dialectProfile => _dialectProfile;
+
+  String get dialectStatusLabel {
+    if (_dialectProfile.isSpecialized) {
+      return '${_dialectProfile.lockedRegion!.displayName} 방언 특화 적용';
+    }
+    final leader = _dialectProfile.leadingRegion;
+    if (leader != null) {
+      return '방언 학습: ${leader.displayName} ${_dialectProfile.leadingCount}/${DialectProfile.activationThreshold}';
+    }
+    return '방언 학습 대기 (0/${DialectProfile.activationThreshold})';
+  }
 
   String get formattedSelectedDate =>
       '${_selectedDate.month}월 ${_selectedDate.day}일';
+
+  Future<void> _loadDialectProfile() async {
+    _dialectProfile = await dialectRepository.loadProfile();
+    debugPrint('[방언 프로필 로드] $dialectStatusLabel');
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> resetDialectProfile() async {
+    _dialectProfile = await dialectRepository.resetProfile();
+    debugPrint('[방언 프로필 초기화 완료]');
+    if (!_disposed) notifyListeners();
+  }
 
   Future<void> _initTts() async {
     try {
@@ -81,24 +114,51 @@ class KioskViewModel extends ChangeNotifier {
       _speechInitialized = await _speech.initialize(
         onStatus: (status) {
           debugPrint('[STT STATUS] 현재 마이크 상태: $status');
-          if ((status == 'notListening' || status == 'done') &&
-              !_isSpeaking &&
-              !_isProcessing &&
-              _silenceTimer != null &&
-              _silenceTimer!.isActive &&
-              _lastRecognizedWords.isEmpty) {
-            Future.delayed(const Duration(milliseconds: 250), () {
+          if (status != 'done') return;
+          if (_disposed ||
+              _isSpeaking ||
+              _isProcessing ||
+              !_isListening ||
+              _silenceTimer == null ||
+              !_silenceTimer!.isActive) {
+            return;
+          }
+
+          if (_lastRecognizedWords.isEmpty) {
+            if (_sttClientErrorCount >= 2) return;
+            _retryListenTimer?.cancel();
+            _retryListenTimer = Timer(const Duration(milliseconds: 350), () {
               if (!_disposed &&
                   !_isProcessing &&
                   !_isSpeaking &&
-                  _step != KioskStep.idle) {
+                  _isListening &&
+                  _step != KioskStep.idle &&
+                  _lastRecognizedWords.isEmpty) {
                 _listenOnce();
+              }
+            });
+          } else {
+            _cancelSilenceTimer();
+            _silenceTimer = Timer(const Duration(milliseconds: 350), () {
+              if (!_disposed &&
+                  !_isProcessing &&
+                  !_isSpeaking &&
+                  _lastRecognizedWords.isNotEmpty) {
+                submitUserUtterance(
+                  _lastRecognizedWords,
+                  candidates: List<SpeechCandidate>.from(_lastCandidates),
+                );
               }
             });
           }
         },
         onError: (errorNotification) {
           debugPrint('[STT ERROR] ${errorNotification.errorMsg}');
+          if (errorNotification.errorMsg.contains('error_client') ||
+              errorNotification.errorMsg.contains('error_busy')) {
+            _sttClientErrorCount++;
+            _retryListenTimer?.cancel();
+          }
         },
       );
       return _speechInitialized;
@@ -118,6 +178,7 @@ class KioskViewModel extends ChangeNotifier {
     _selectedSchedule = null;
     _selectedSeat = null;
     _lastRecognizedWords = '';
+    _lastCandidates = [];
 
     await _ensureSpeechInitialized();
 
@@ -133,16 +194,18 @@ class KioskViewModel extends ChangeNotifier {
     required AvatarPose pose,
     bool listenAfterSpeak = true,
   }) async {
-    _cancelSilenceTimer();
+    _cancelAllTimers();
     _lastRecognizedWords = '';
+    _lastCandidates = [];
     _isListening = false;
+    _isSpeaking = true;
+    _isProcessing = false;
     try {
-      await _speech.stop();
+      await _speech.cancel();
     } catch (_) {}
 
     _aiMessage = message;
     _pose = pose;
-    _isSpeaking = true;
     if (!_disposed) notifyListeners();
 
     debugPrint('[TTS 발화 시작] "$message" (포즈: ${pose.name})');
@@ -154,7 +217,7 @@ class KioskViewModel extends ChangeNotifier {
     _isSpeaking = false;
     debugPrint('[TTS 발화 완료]');
 
-    await Future.delayed(const Duration(milliseconds: 400));
+    await Future.delayed(const Duration(milliseconds: 450));
     if (_disposed || _step == KioskStep.idle) return;
 
     if (listenAfterSpeak &&
@@ -172,13 +235,18 @@ class KioskViewModel extends ChangeNotifier {
   }
 
   Future<void> _startListeningWithEightSecTimeout() async {
-    _cancelSilenceTimer();
+    _cancelAllTimers();
     _lastRecognizedWords = '';
+    _lastCandidates = [];
+    _sttClientErrorCount = 0;
 
     _silenceTimer = Timer(const Duration(seconds: 8), () {
-      if (!_disposed && !_isProcessing) {
+      if (!_disposed && !_isProcessing && !_isSpeaking) {
         if (_lastRecognizedWords.trim().isNotEmpty) {
-          submitUserUtterance(_lastRecognizedWords);
+          submitUserUtterance(
+            _lastRecognizedWords,
+            candidates: List<SpeechCandidate>.from(_lastCandidates),
+          );
         } else {
           _handleSilenceTimeout();
         }
@@ -190,34 +258,71 @@ class KioskViewModel extends ChangeNotifier {
 
   Future<void> _listenOnce() async {
     final isReady = await _ensureSpeechInitialized();
-    if (!isReady || _disposed) return;
+    if (!isReady || _disposed || _isSpeaking || _isProcessing || !_isListening) {
+      return;
+    }
 
     try {
-      _isListening = true;
-      if (!_disposed) notifyListeners();
+      if (_speech.isListening) {
+        await _speech.cancel();
+        await Future.delayed(const Duration(milliseconds: 150));
+      }
+      if (_disposed || _isSpeaking || _isProcessing || !_isListening) return;
 
       await _speech.listen(
         localeId: 'ko_KR',
         listenFor: const Duration(seconds: 8),
         pauseFor: const Duration(seconds: 3),
-        partialResults: true,
-        cancelOnError: false,
+        listenOptions: stt.SpeechListenOptions(
+          listenMode: stt.ListenMode.dictation,
+          partialResults: true,
+          cancelOnError: false,
+          onDevice: false,
+        ),
         onResult: (result) {
+          if (_disposed || _isSpeaking || _isProcessing || !_isListening) {
+            return;
+          }
+
           final words = result.recognizedWords.trim();
           if (words.isEmpty) return;
 
+          _sttClientErrorCount = 0;
           _lastRecognizedWords = words;
-          debugPrint('[STT 인식중] "$words" (최종: ${result.finalResult})');
+          _lastCandidates = result.alternates
+              .where((a) => a.recognizedWords.trim().isNotEmpty)
+              .map(
+                (a) => SpeechCandidate(
+              text: a.recognizedWords.trim(),
+              confidence: a.confidence,
+            ),
+          )
+              .toList();
+
+          if (_lastCandidates.isEmpty) {
+            _lastCandidates = [SpeechCandidate(text: words)];
+          }
+
+          debugPrint(
+            '[STT 인식중] 1순위: "$words" | 전체후보(${_lastCandidates.length}): ${_lastCandidates.map((c) => c.text).toList()} (최종: ${result.finalResult})',
+          );
 
           _cancelSilenceTimer();
           if (result.finalResult) {
-            submitUserUtterance(words);
+            submitUserUtterance(
+              words,
+              candidates: List<SpeechCandidate>.from(_lastCandidates),
+            );
           } else {
             _silenceTimer = Timer(const Duration(seconds: 3), () {
               if (!_disposed &&
                   !_isProcessing &&
+                  !_isSpeaking &&
                   _lastRecognizedWords.isNotEmpty) {
-                submitUserUtterance(_lastRecognizedWords);
+                submitUserUtterance(
+                  _lastRecognizedWords,
+                  candidates: List<SpeechCandidate>.from(_lastCandidates),
+                );
               }
             });
           }
@@ -227,9 +332,10 @@ class KioskViewModel extends ChangeNotifier {
   }
 
   Future<void> _handleSilenceTimeout() async {
+    _cancelAllTimers();
     _isListening = false;
     try {
-      await _speech.stop();
+      await _speech.cancel();
     } catch (_) {}
 
     _retryCount++;
@@ -272,18 +378,28 @@ class KioskViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> submitUserUtterance(String utterance) async {
-    if (_isProcessing || utterance.trim().isEmpty) return;
+  Future<void> submitUserUtterance(
+      String utterance, {
+        List<SpeechCandidate>? candidates,
+      }) async {
+    if (_isProcessing || _isSpeaking || utterance.trim().isEmpty) return;
     _isProcessing = true;
     _isListening = false;
-    _cancelSilenceTimer();
+    _cancelAllTimers();
     try {
-      await _speech.stop();
+      await _speech.cancel();
     } catch (_) {}
     if (!_disposed) notifyListeners();
 
+    final effectiveCandidates = candidates ??
+        (_lastCandidates.isNotEmpty
+            ? List<SpeechCandidate>.from(_lastCandidates)
+            : [SpeechCandidate(text: utterance.trim())]);
+
     debugPrint('\n----------------------------------------');
-    debugPrint('[USER -> AI] 최종 발화: "$utterance" (단계: $_step)');
+    debugPrint(
+      '[USER -> AI] 최종 발화: "$utterance" | 후보: ${effectiveCandidates.map((e) => e.text).toList()} (단계: $_step)',
+    );
 
     try {
       if (_step == KioskStep.paymentGuide) {
@@ -295,6 +411,8 @@ class KioskViewModel extends ChangeNotifier {
       final result = await aiService.analyzeSpeech(
         currentStep: _step,
         userSpeech: utterance,
+        candidates: effectiveCandidates,
+        dialectProfile: _dialectProfile,
       );
 
       if (!result.isUnderstood) {
@@ -306,6 +424,8 @@ class KioskViewModel extends ChangeNotifier {
         return;
       }
 
+      await _recordDialectIfDetected(result, utterance);
+
       _retryCount = 0;
       await _advanceStateWithAiResult(result);
     } finally {
@@ -313,10 +433,47 @@ class KioskViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> _recordDialectIfDetected(
+      AiParseResult result,
+      String rawUtterance,
+      ) async {
+    if (result.detectedRegion == DialectRegion.standard) return;
+
+    final wasSpecialized = _dialectProfile.isSpecialized;
+    final updated = await dialectRepository.recordDialectObservation(
+      region: result.detectedRegion,
+      expression: result.detectedDialectPhrase ?? rawUtterance,
+    );
+    _dialectProfile = updated;
+
+    final count = updated.countFor(result.detectedRegion);
+    final ratioPct =
+    (updated.dominanceRatioFor(result.detectedRegion) * 100).round();
+    debugPrint(
+      '[방언 학습 누적] ${result.detectedRegion.displayName} ($count/${DialectProfile.activationThreshold}, 비중 $ratioPct%) | 표현: "${result.detectedDialectPhrase ?? rawUtterance}"',
+    );
+
+    if (!wasSpecialized && updated.isSpecialized) {
+      debugPrint(
+        '================ [지역 방언 자동 특화 활성화: ${updated.lockedRegion!.displayName}] ================',
+      );
+    }
+
+    if (!_disposed) notifyListeners();
+  }
+
   Future<void> _advanceStateWithAiResult(AiParseResult result) async {
     switch (_step) {
       case KioskStep.askDestination:
-        _selectedDestination = result.extractedValue ?? '안산';
+        final dest = result.extractedValue?.trim();
+        if (dest == null || dest.length < 2) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 도착지를 다시 말씀해 주세요.',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
+        _selectedDestination = dest;
         _step = KioskStep.confirmDestination;
         await _speakAndListen(
           message: '말씀하신 도착지가 $_selectedDestination 맞을까요?',
@@ -325,6 +482,13 @@ class KioskViewModel extends ChangeNotifier {
         break;
 
       case KioskStep.confirmDestination:
+        if (result.isAffirmative == null) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 잘 못 알아들었습니다. ${_getRepeatPromptForCurrentStep()}',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
         if (result.isAffirmative == true) {
           final now = DateTime.now();
           _selectedDate = now;
@@ -346,8 +510,7 @@ class KioskViewModel extends ChangeNotifier {
             _step = KioskStep.askTime;
             final firstTime = remainingToday.first.formattedDepTime;
             final lastTime = remainingToday.last.formattedDepTime;
-            final timeStr =
-                '${now.hour}시 ${now.minute}분';
+            final timeStr = '${now.hour}시 ${now.minute}분';
             await _speakAndListen(
               message:
               '오늘 현재 시각 $timeStr 기준, $_selectedDestination행 버스는 $firstTime부터 $lastTime까지 총 ${remainingToday.length}대 있습니다. 몇 시 차를 타시겠어요?',
@@ -383,9 +546,16 @@ class KioskViewModel extends ChangeNotifier {
           return;
         }
 
-        final y = int.parse(val.substring(0, 4));
-        final m = int.parse(val.substring(4, 6));
-        final d = int.parse(val.substring(6, 8));
+        final y = int.tryParse(val.substring(0, 4));
+        final m = int.tryParse(val.substring(4, 6));
+        final d = int.tryParse(val.substring(6, 8));
+        if (y == null || m == null || d == null) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 출발하실 날짜를 다시 말씀해 주세요.',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
         _selectedDate = DateTime(y, m, d);
 
         final dateSchedules = await busRepository.getSchedulesForDate(
@@ -422,8 +592,7 @@ class KioskViewModel extends ChangeNotifier {
           }
 
           await _speakAndListen(
-            message:
-            '$m월 $d일에도 예약 가능한 버스가 없습니다. 다른 날짜를 말씀해 주세요.',
+            message: '$m월 $d일에도 예약 가능한 버스가 없습니다. 다른 날짜를 말씀해 주세요.',
             pose: AvatarPose.reask,
           );
         }
@@ -440,12 +609,23 @@ class KioskViewModel extends ChangeNotifier {
           return;
         }
 
-        final val = result.extractedValue ?? 'FASTEST';
+        final val = result.extractedValue?.trim();
+        final isValidTime =
+            val != null && RegExp(r'^\d{2}:\d{2}$').hasMatch(val);
+
+        if (val != 'FASTEST' && !isValidTime) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 원하시는 출발 시간을 다시 말씀해 주세요.',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
+
         if (val == 'FASTEST') {
           _selectedSchedule = _availableSchedules.first;
         } else {
           _selectedSchedule = _availableSchedules.firstWhere(
-                (s) => s.formattedDepTime.compareTo(val) >= 0,
+                (s) => s.formattedDepTime.compareTo(val!) >= 0,
             orElse: () => _availableSchedules.last,
           );
         }
@@ -458,11 +638,17 @@ class KioskViewModel extends ChangeNotifier {
         break;
 
       case KioskStep.confirmTime:
+        if (result.isAffirmative == null) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 잘 못 알아들었습니다. ${_getRepeatPromptForCurrentStep()}',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
         if (result.isAffirmative == true) {
           _step = KioskStep.askSeat;
           await _speakAndListen(
-            message:
-            '현재 앞쪽 3번, 4번과 뒤쪽 7번, 8번 좌석이 남아 있습니다. 몇 번 자리로 드릴까요?',
+            message: '현재 앞쪽 3번, 4번과 뒤쪽 7번, 8번 좌석이 남아 있습니다. 몇 번 자리로 드릴까요?',
             pose: AvatarPose.pointCenter,
           );
         } else {
@@ -476,7 +662,15 @@ class KioskViewModel extends ChangeNotifier {
         break;
 
       case KioskStep.askSeat:
-        _selectedSeat = result.extractedValue ?? '3';
+        final seat = result.extractedValue?.trim();
+        if (seat == null || !availableSeats.contains(seat)) {
+          await _speakAndListen(
+            message: '남아있는 3번, 4번, 7번, 8번 좌석 중 원하시는 번호를 말씀해 주세요.',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
+        _selectedSeat = seat;
         _step = KioskStep.confirmSeat;
         await _speakAndListen(
           message:
@@ -486,6 +680,13 @@ class KioskViewModel extends ChangeNotifier {
         break;
 
       case KioskStep.confirmSeat:
+        if (result.isAffirmative == null) {
+          await _speakAndListen(
+            message: '죄송합니다 어르신, 잘 못 알아들었습니다. ${_getRepeatPromptForCurrentStep()}',
+            pose: AvatarPose.reask,
+          );
+          return;
+        }
         if (result.isAffirmative == true) {
           _step = KioskStep.paymentGuide;
           await _speakAndListen(
@@ -509,13 +710,14 @@ class KioskViewModel extends ChangeNotifier {
   }
 
   Future<void> insertCardAndPay() async {
-    if (_step != KioskStep.paymentGuide && _step != KioskStep.paymentProcessing) {
+    if (_step != KioskStep.paymentGuide &&
+        _step != KioskStep.paymentProcessing) {
       return;
     }
-    _cancelSilenceTimer();
+    _cancelAllTimers();
     _isListening = false;
     try {
-      await _speech.stop();
+      await _speech.cancel();
     } catch (_) {}
 
     _step = KioskStep.paymentProcessing;
@@ -544,9 +746,9 @@ class KioskViewModel extends ChangeNotifier {
   }
 
   void resetToIdle() {
-    _cancelSilenceTimer();
+    _cancelAllTimers();
     try {
-      _speech.stop();
+      _speech.cancel();
       _tts.stop();
     } catch (_) {}
     _step = KioskStep.idle;
@@ -554,6 +756,7 @@ class KioskViewModel extends ChangeNotifier {
     _isProcessing = false;
     _isSpeaking = false;
     _isListening = false;
+    _sttClientErrorCount = 0;
     _retryCount = 0;
     _noScheduleRetryCount = 0;
     _selectedDestination = null;
@@ -562,6 +765,7 @@ class KioskViewModel extends ChangeNotifier {
     _selectedSchedule = null;
     _selectedSeat = null;
     _lastRecognizedWords = '';
+    _lastCandidates = [];
     if (!_disposed) notifyListeners();
   }
 
@@ -570,11 +774,17 @@ class KioskViewModel extends ChangeNotifier {
     _silenceTimer = null;
   }
 
+  void _cancelAllTimers() {
+    _cancelSilenceTimer();
+    _retryListenTimer?.cancel();
+    _retryListenTimer = null;
+  }
+
   @override
   void dispose() {
     _disposed = true;
-    _cancelSilenceTimer();
-    _speech.stop();
+    _cancelAllTimers();
+    _speech.cancel();
     _tts.stop();
     super.dispose();
   }
