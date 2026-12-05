@@ -1,9 +1,17 @@
+// [역할] JSON 파싱(dart:convert), 로그 출력(foundation), HTTP GET 요청(http), 버스 배차 모델 불러오기
+// [이론] (2장: Dart/Flutter/외부 package import), (5장: import ... as http 별칭)
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../models/bus_schedule.dart';
 
+// ==================== [구간 시작: 국토교통부 TAGO 시외버스 공공 API 서비스 (TagoBusService)] ====================
+// [역할] ① 도시명으로 TAGO 터미널 ID 검색(간이정류소 별칭 대체 포함) ② 출발·도착 터미널 ID로 배차 시간표 HTTP GET 조회 ③ 당일 조회 제약 우회 날짜 치환 ④ API 장애·누락 노선 시 백업 시간표 제공
+// [이론] (5장: HTTP GET + REST API + JSON 파싱 + API 키 주입), (6장: statusCode 검사 + .timeout() + List<BusSchedule> 모델 변환), (7장: MVVM의 Service 계층)
 class TagoBusService {
+  // -------------------- [API 키 · 기본 URL · 별칭 매핑 상수 구간] --------------------
+  // [역할] --dart-define-from-file로 주입된 TAGO_API_KEY, API 베이스 주소, 키 URL 인코딩 Getter, 미등록 간이정류소 별칭 매핑표 정의
+  // [이론] (2장: static const, _private, Getter get + =>), (5장: String.fromEnvironment API 키 관리)
   static const String _rawKey = String.fromEnvironment('TAGO_API_KEY');
   static const String _baseUrl =
       'http://apis.data.go.kr/1613000/SuburbsBusInfo';
@@ -19,6 +27,9 @@ class TagoBusService {
     '동서울': '동서울',
   };
 
+  // -------------------- [터미널 ID 조회 구간 (fetchTerminalId / _queryTerminalIdOnce)] --------------------
+  // [역할] 도시명 키워드로 TAGO 터미널 ID를 조회하고, 미등록 간이정류소(예: 규암)면 별칭 터미널(부여)로 1회 재검색
+  // [이론] (5장: Future<String?>, async/await, HTTP GET 요청, Uri.parse, jsonDecode + as Map<String, dynamic>), (6장: .timeout(6초), statusCode != 200 검사), (2장: is List / is Map 런타임 타입 분기, ?.)
   Future<String?> fetchTerminalId(String cityKeyword) async {
     if (_rawKey.isEmpty) {
       debugPrint('[TAGO API ERROR] TAGO_API_KEY가 비어 있습니다!');
@@ -57,6 +68,7 @@ class TagoBusService {
     final items = data['response']?['body']?['items'];
     if (items == null || items == '') return null;
 
+    // [역할] 공공데이터 JSON 특성상 결과가 여러 건이면 List, 1건이면 Map으로 오는 두 구조를 모두 처리
     final rawItem = items['item'];
     if (rawItem is List && rawItem.isNotEmpty) {
       final id = rawItem.first['terminalId']?.toString();
@@ -72,6 +84,9 @@ class TagoBusService {
     return null;
   }
 
+  // -------------------- [실시간 배차 시간표 조회 구간 (fetchSchedules)] --------------------
+  // [역할] 출발·도착 터미널 ID를 얻어 GetStrtpntAlocFndSuberbsBusInfo를 호출하고, 당일 기준 조회 제약 우회를 위해 오늘(todayYmd)로 요청한 뒤 사용자가 선택한 날짜(dateYmd)로 치환
+  // [이론] (5장: Future<List<BusSchedule>>, async/await, HTTP GET, try/catch 예외 처리, jsonDecode), (6장: .timeout(8초), statusCode == 200 검사, Iterable.map(...).toList()로 여러 Map → List<BusSchedule> 변환)
   Future<List<BusSchedule>> fetchSchedules({
     required String depCity,
     required String arrCity,
@@ -133,6 +148,7 @@ class TagoBusService {
       return apiSchedules;
     }
 
+    // [역할] API 응답이 비어 있거나 통신 장애 발생 시 백업 시간표로 폴백
     return _getRealFallbackTimetable(
       depCity: depCity,
       arrCity: arrCity,
@@ -140,6 +156,9 @@ class TagoBusService {
     );
   }
 
+  // -------------------- [날짜 치환 모델 변환 헬퍼 구간 (_mapWithTargetDate)] --------------------
+  // [역할] API에서 받은 오늘 기준 시각(HHMM)은 유지하고 앞 8자리 날짜만 사용자 요청 날짜(targetYmd)로 치환해 BusSchedule 객체 생성
+  // [이론] (6장: JSON Map → Model 객체 변환), (2장: ?? 기본값 처리, 문자열 보간)
   BusSchedule _mapWithTargetDate(
       Map<String, dynamic> json,
       String targetYmd,
@@ -161,6 +180,9 @@ class TagoBusService {
     );
   }
 
+  // -------------------- [오프라인·누락 노선 백업 시간표 생성 구간 (_getRealFallbackTimetable)] --------------------
+  // [역할] 천안 출발 실제 운행 노선(22개 목적지·요금)에 대해 첫차 06:50 ~ 막차 20:40 백업 배차 리스트 반환 (미운행 지역은 빈 리스트 반환)
+  // [이론] (2장: const Map/List, Named Parameters + required), (6장: List.map(...).toList()로 데이터 목록 → 모델 객체 목록 변환)
   List<BusSchedule> _getRealFallbackTimetable({
     required String depCity,
     required String arrCity,
@@ -228,3 +250,4 @@ class TagoBusService {
     }).toList();
   }
 }
+// ==================== [구간 끝: TagoBusService] ====================
